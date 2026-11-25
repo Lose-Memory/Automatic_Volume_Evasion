@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Reflection;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 using NAudio.Wave;
@@ -37,11 +39,24 @@ public sealed class AudioEngine : IDisposable
     private const int TickMs = 50;
     private const float SilenceDb = -100f;
 
+    /// <summary>兜底快照间隔：正常情况下新会话靠通知事件到达，这个只用来修复漏掉的事件。</summary>
+    private static readonly TimeSpan SnapshotInterval = TimeSpan.FromMinutes(10);
+
     private readonly SettingsStore _store;
     private readonly object _lock = new();
     private readonly Dictionary<string, AppEntry> _apps = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, string> _processNames = new();
     private readonly Dictionary<string, TargetRuntime> _runtime = new(StringComparer.OrdinalIgnoreCase);
+
+    // 会话按实例 ID 跟踪，不再每次扫描重新枚举（每次 GetSessionEnumerator 会泄漏原生内存）。
+    private readonly List<SessionRef> _renderSessions = [];
+    private readonly List<SessionRef> _captureSessions = [];
+    private readonly HashSet<string> _knownInstances = new(StringComparer.Ordinal);
+    private readonly ConcurrentQueue<PendingSession> _pendingSessions = new();
+
+    private static readonly ConstructorInfo? SessionCtor = typeof(AudioSessionControl)
+        .GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+        .FirstOrDefault(c => c.GetParameters() is [{ ParameterType.Name: "IAudioSessionControl" }]);
 
     private Thread? _thread;
     private volatile bool _running;
@@ -57,6 +72,7 @@ public sealed class AudioEngine : IDisposable
     private DateTime _lastSessionScan = DateTime.MinValue;
     private DateTime _lastCaptureScan = DateTime.MinValue;
     private DateTime _lastDeviceScan = DateTime.MinValue;
+    private DateTime _lastSnapshot = DateTime.MinValue;
     private bool _deviceScanLogged;
 
     /// <summary>Benchmark mode: evaluate triggers but never touch any volume.</summary>
@@ -148,12 +164,15 @@ public sealed class AudioEngine : IDisposable
         var settings = _store.Settings;
 
         EnsureDevices(now);
-        // Output sessions are expensive to enumerate and a video signal tolerates a second of lag.
+        DrainPendingSessions();
+
+        // Sessions arrive through the session-created notification; this pass only drops the ones
+        // that expired so the process list stays current.
         if ((now - _lastSessionScan).TotalMilliseconds >= 1000)
         {
             var sw = DryRun ? System.Diagnostics.Stopwatch.StartNew() : null;
 
-            ScanSessions();
+            PruneSessions();
             if (sw != null)
             {
                 sw.Stop();
@@ -165,8 +184,8 @@ public sealed class AudioEngine : IDisposable
             _lastSessionScan = now;
         }
 
-        // Capture sessions are cheap to enumerate and the mic trigger is a binary signal, so this
-        // runs at the user's configured rate (200 ms by default) to keep the reaction snappy.
+        // Capture state is read from the tracked sessions, so the mic trigger can run at the user's
+        // configured rate (200 ms by default) without re-enumerating anything.
         if ((now - _lastCaptureScan).TotalMilliseconds >= settings.ScanMsCapture)
         {
             var sw = DryRun ? System.Diagnostics.Stopwatch.StartNew() : null;
@@ -249,6 +268,7 @@ public sealed class AudioEngine : IDisposable
         {
             _enumerator = new MMDeviceEnumerator();
             _lastDeviceScan = DateTime.MinValue;
+            _lastSnapshot = DateTime.MinValue;
         }
 
         if (now - _lastDeviceScan < TimeSpan.FromSeconds(30)) return;
@@ -256,28 +276,28 @@ public sealed class AudioEngine : IDisposable
         _lastDeviceScan = now;
         try
         {
-            var devices = new List<MMDevice>();
-            foreach (var device in _enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
-                devices.Add(device);
-
-            foreach (var old in _renderDevices) old.Dispose();
-            _renderDevices = devices;
+            SyncDeviceSet(DataFlow.Render, isCapture: false);
+            SyncDeviceSet(DataFlow.Capture, isCapture: true);
 
             _defaultCapture?.Dispose();
             _defaultCapture = _enumerator.HasDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia)
                 ? _enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia)
                 : null;
 
-            foreach (var old in _captureDevices) old.Dispose();
-            _captureDevices = [];
-            foreach (var device in _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
-                _captureDevices.Add(device);
-
             if (!_deviceScanLogged)
             {
                 _deviceScanLogged = true;
-                Log.Write($"设备扫描: 输出 {devices.Count} 个, 录音 {_captureDevices.Count} 个, " +
+                Log.Write($"设备扫描: 输出 {_renderDevices.Count} 个, 录音 {_captureDevices.Count} 个, " +
                           $"默认录音 = {_defaultCapture?.FriendlyName ?? "无"}");
+            }
+
+            // 兜底：极少数情况下会话创建通知会丢，定期重取一次快照把漏掉的会话补上。
+            // 单次快照会泄漏约 1–2 KB 原生内存，10 分钟一次可以忽略。
+            if (now - _lastSnapshot >= SnapshotInterval)
+            {
+                _lastSnapshot = now;
+                foreach (var device in _renderDevices) SnapshotSessions(device, isCapture: false);
+                foreach (var device in _captureDevices) SnapshotSessions(device, isCapture: true);
             }
         }
         catch (Exception ex)
@@ -285,6 +305,170 @@ public sealed class AudioEngine : IDisposable
             _lastError = ex.Message;
             Log.Write($"扫描音频设备失败: {ex.Message}");
         }
+    }
+
+    /// <summary>按设备 ID 对齐设备列表：设备没变就复用旧对象，避免反复销毁/重建会话管理器。</summary>
+    private void SyncDeviceSet(DataFlow flow, bool isCapture)
+    {
+        var current = isCapture ? _captureDevices : _renderDevices;
+        var byId = new Dictionary<string, MMDevice>(StringComparer.OrdinalIgnoreCase);
+        foreach (var device in current) byId[device.ID] = device;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var device in _enumerator!.EnumerateAudioEndPoints(flow, DeviceState.Active))
+        {
+            string id;
+            try { id = device.ID; }
+            catch
+            {
+                device.Dispose();
+                continue;
+            }
+
+            if (!seen.Add(id) || byId.ContainsKey(id))
+            {
+                device.Dispose();
+                continue;
+            }
+
+            byId[id] = device;
+            InitSessionSource(device, isCapture);
+        }
+
+        foreach (var id in byId.Keys.Where(k => !seen.Contains(k)).ToList())
+        {
+            try { byId[id].Dispose(); } catch { }
+            byId.Remove(id);
+        }
+
+        current.Clear();
+        current.AddRange(byId.Values);
+    }
+
+    private void InitSessionSource(MMDevice device, bool isCapture)
+    {
+        try
+        {
+            var manager = device.AudioSessionManager;
+            manager.OnSessionCreated += (_, session) => OnSessionCreated(session, isCapture);
+            SnapshotSessions(device, isCapture);
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"初始化会话来源失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>取一次会话快照并登记新会话。每次调用都会新建一个枚举器，所以只在初始化和兜底时用。</summary>
+    private void SnapshotSessions(MMDevice device, bool isCapture)
+    {
+        try
+        {
+            var manager = device.AudioSessionManager;
+            manager.RefreshSessions();
+            var sessions = manager.Sessions;
+            if (sessions == null) return;
+
+            for (var i = 0; i < sessions.Count; i++)
+                TrackSession(sessions[i], isCapture);
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"会话快照失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>会话创建通知可能来自任意 COM 线程：先包装好，再交给引擎线程登记。</summary>
+    private void OnSessionCreated(object session, bool isCapture)
+    {
+        try
+        {
+            if (SessionCtor?.Invoke([session]) is AudioSessionControl control)
+                _pendingSessions.Enqueue(new PendingSession(control, isCapture));
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"会话创建通知处理失败: {ex.Message}");
+        }
+    }
+
+    private void DrainPendingSessions()
+    {
+        while (_pendingSessions.TryDequeue(out var pending))
+            TrackSession(pending.Control, pending.IsCapture);
+    }
+
+    private void TrackSession(AudioSessionControl control, bool isCapture)
+    {
+        try
+        {
+            var pid = (int)control.GetProcessID;
+            if (pid == 0 || pid == Environment.ProcessId) return;
+            if (control.IsSystemSoundsSession) return;
+
+            var instanceId = SafeInstanceId(control, pid);
+            if (!_knownInstances.Add(instanceId)) return;
+
+            var name = ResolveProcessName(pid);
+            if (name == null)
+            {
+                _knownInstances.Remove(instanceId);
+                return;
+            }
+
+            var session = new SessionRef(instanceId, control, pid, name);
+            if (isCapture)
+            {
+                _captureSessions.Add(session);
+                return;
+            }
+
+            _renderSessions.Add(session);
+            var key = Normalize(name);
+            if (!_apps.TryGetValue(key, out var app))
+                _apps[key] = app = new AppEntry { Key = key, Name = name };
+            app.Sessions.Add(session);
+        }
+        catch
+        {
+            // 读取属性时会话已经结束
+        }
+    }
+
+    private void PruneSessions()
+    {
+        for (var i = _renderSessions.Count - 1; i >= 0; i--)
+        {
+            var session = _renderSessions[i];
+            if (!IsExpired(session)) continue;
+            _renderSessions.RemoveAt(i);
+            _knownInstances.Remove(session.InstanceId);
+
+            var key = Normalize(session.ProcessName);
+            if (!_apps.TryGetValue(key, out var app)) continue;
+            app.Sessions.Remove(session);
+            if (app.Sessions.Count == 0) _apps.Remove(key);
+        }
+
+        for (var i = _captureSessions.Count - 1; i >= 0; i--)
+        {
+            var session = _captureSessions[i];
+            if (!IsExpired(session)) continue;
+            _captureSessions.RemoveAt(i);
+            _knownInstances.Remove(session.InstanceId);
+        }
+
+        var livePids = new HashSet<int>();
+        foreach (var session in _renderSessions) livePids.Add(session.Pid);
+        foreach (var session in _captureSessions) livePids.Add(session.Pid);
+        foreach (var pid in _processNames.Keys.Where(p => !livePids.Contains(p)).ToList())
+            _processNames.Remove(pid);
+    }
+
+    private static bool IsExpired(SessionRef session)
+    {
+        try { return session.Control.State == AudioSessionState.AudioSessionStateExpired; }
+        catch { return true; }
     }
 
     private void ResetDevices()
@@ -306,78 +490,11 @@ public sealed class AudioEngine : IDisposable
         _enumerator?.Dispose();
         _enumerator = null;
         _lastDeviceScan = DateTime.MinValue;
+        _lastSnapshot = DateTime.MinValue;
         _apps.Clear();
-    }
-
-    private void ScanSessions()
-    {
-        var found = new Dictionary<string, AppEntry>(StringComparer.OrdinalIgnoreCase);
-        var livePids = new HashSet<int>();
-
-        foreach (var device in _renderDevices)
-        {
-            SessionCollection sessions;
-            try
-            {
-                var manager = device.AudioSessionManager;
-                manager.RefreshSessions();
-                sessions = manager.Sessions;
-            }
-            catch
-            {
-                continue;
-            }
-
-            for (var i = 0; i < sessions.Count; i++)
-            {
-                try
-                {
-                    var session = sessions[i];
-                    if (session.State == AudioSessionState.AudioSessionStateExpired) continue;
-
-                    var pid = (int)session.GetProcessID;
-                    if (pid == 0 || session.IsSystemSoundsSession) continue;
-                    if (pid == Environment.ProcessId) continue;
-
-                    var name = ResolveProcessName(pid);
-                    if (name == null) continue;
-
-                    livePids.Add(pid);
-                    var key = Normalize(name);
-                    if (!found.TryGetValue(key, out var app))
-                        found[key] = app = new AppEntry { Key = key, Name = name };
-
-                    var instanceId = SafeInstanceId(session, pid, i);
-                    app.Sessions.Add(new SessionRef(instanceId, session));
-                }
-                catch
-                {
-                    // Session vanished mid-scan.
-                }
-            }
-        }
-
-        foreach (var pid in _processNames.Keys.Where(p => !livePids.Contains(p)).ToList())
-            _processNames.Remove(pid);
-
-        // Keep existing SessionRef objects (they hold base volumes) when the instance is unchanged.
-        foreach (var (key, scanned) in found)
-        {
-            if (!_apps.TryGetValue(key, out var existing))
-            {
-                _apps[key] = scanned;
-                continue;
-            }
-
-            var previous = existing.Sessions.ToDictionary(s => s.InstanceId, StringComparer.Ordinal);
-            existing.Name = scanned.Name;
-            existing.Sessions = scanned.Sessions
-                .Select(s => previous.TryGetValue(s.InstanceId, out var old) ? old : s)
-                .ToList();
-        }
-
-        foreach (var key in _apps.Keys.Where(k => !found.ContainsKey(k)).ToList())
-            _apps.Remove(key);
+        _renderSessions.Clear();
+        _captureSessions.Clear();
+        _knownInstances.Clear();
     }
 
     private string? ResolveProcessName(int pid)
@@ -396,10 +513,10 @@ public sealed class AudioEngine : IDisposable
         }
     }
 
-    private static string SafeInstanceId(AudioSessionControl session, int pid, int index)
+    private static string SafeInstanceId(AudioSessionControl session, int pid)
     {
         try { return session.GetSessionInstanceIdentifier; }
-        catch { return $"{pid}|{index}"; }
+        catch { return $"{pid}|{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(session):X}"; }
     }
 
     private static string Normalize(string name) =>
@@ -469,45 +586,20 @@ public sealed class AudioEngine : IDisposable
     {
         string? owner = null;
 
-        foreach (var device in _captureDevices)
+        foreach (var session in _captureSessions)
         {
-            SessionCollection sessions;
             try
             {
-                var manager = device.AudioSessionManager;
-                manager.RefreshSessions();
-                sessions = manager.Sessions;
+                if (session.Control.State != AudioSessionState.AudioSessionStateActive) continue;
+                if (IsIgnoredCapture(session.ProcessName, settings.IgnoredCaptureProcesses)) continue;
+
+                owner = session.ProcessName;
+                break;
             }
             catch
             {
-                continue;
+                // 会话结束了，等下一次清理把它去掉
             }
-
-            for (var i = 0; i < sessions.Count; i++)
-            {
-                try
-                {
-                    var session = sessions[i];
-                    if (session.IsSystemSoundsSession) continue;
-
-                    var pid = (int)session.GetProcessID;
-                    if (pid == 0 || pid == Environment.ProcessId) continue;
-                    if (session.State != AudioSessionState.AudioSessionStateActive) continue;
-
-                    var name = ResolveProcessName(pid);
-                    if (name == null) continue;
-                    if (IsIgnoredCapture(name, settings.IgnoredCaptureProcesses)) continue;
-
-                    owner = name;
-                    break;
-                }
-                catch
-                {
-                    // Session vanished mid-scan.
-                }
-            }
-
-            if (owner != null) break;
         }
 
         if (owner == _micOwner) return;
@@ -663,29 +755,13 @@ public sealed class AudioEngine : IDisposable
         }
 
         Log.Write("=== 录音会话 ===");
-        foreach (var device in _captureDevices)
+        foreach (var session in _captureSessions)
         {
             try
             {
-                var manager = device.AudioSessionManager;
-                manager.RefreshSessions();
-                var sessions = manager.Sessions;
-                for (var i = 0; i < sessions.Count; i++)
-                {
-                    try
-                    {
-                        var session = sessions[i];
-                        var pid = (int)session.GetProcessID;
-                        var name = pid == 0 ? "system" : ResolveProcessName(pid) ?? $"PID {pid}";
-                        Log.Write($"  [{device.FriendlyName}] {name}: {session.State}");
-                    }
-                    catch { }
-                }
+                Log.Write($"  {session.ProcessName} (PID {session.Pid}): {session.Control.State}");
             }
-            catch (Exception ex)
-            {
-                Log.Write($"  [{device.FriendlyName}] 枚举失败: {ex.Message}");
-            }
+            catch { }
         }
 
         Log.Write("=== 会话转储 ===");
@@ -943,17 +1019,23 @@ public sealed class AudioEngine : IDisposable
 
     private sealed class SessionRef
     {
-        public SessionRef(string instanceId, AudioSessionControl control)
+        public SessionRef(string instanceId, AudioSessionControl control, int pid, string processName)
         {
             InstanceId = instanceId;
             Control = control;
+            Pid = pid;
+            ProcessName = processName;
         }
 
         public string InstanceId { get; }
         public AudioSessionControl Control { get; }
+        public int Pid { get; }
+        public string ProcessName { get; }
         public float Base { get; set; } = -1f;
         public float Applied { get; set; } = -1f;
     }
+
+    private readonly record struct PendingSession(AudioSessionControl Control, bool IsCapture);
 
     private sealed class AppEntry
     {
