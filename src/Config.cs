@@ -110,6 +110,9 @@ public sealed class AppSettings
     /// <summary>Window backdrop: "None", "Mica" or "Acrylic". Needs Windows 11 22H2 or newer.</summary>
     public string WindowMaterial { get; set; } = "Mica";
 
+    /// <summary>Tray-only mode: never create the settings window; edit settings.json instead.</summary>
+    public bool HeadlessMode { get; set; }
+
     /// <summary>Last window size and position.</summary>
     public WindowPlacement Window { get; set; } = new();
 
@@ -243,16 +246,63 @@ public sealed class SettingsStore : IDisposable
 
     private readonly object _lock = new();
     private readonly System.Threading.Timer _timer;
+    private readonly System.Threading.Timer _reloadTimer;
     private bool _pending;
+    private volatile AppSettings _settings;
+    private FileSystemWatcher? _watcher;
 
     public string FilePath { get; }
-    public AppSettings Settings { get; private set; }
+    public AppSettings Settings => _settings;
 
     public SettingsStore()
     {
         FilePath = Path.Combine(AppContext.BaseDirectory, "settings.json");
-        Settings = Load(FilePath);
+        _settings = Load(FilePath);
         _timer = new System.Threading.Timer(_ => Flush(), null, Timeout.Infinite, Timeout.Infinite);
+        _reloadTimer = new System.Threading.Timer(_ => Reload(), null, Timeout.Infinite, Timeout.Infinite);
+    }
+
+    /// <summary>Watches settings.json so edits made outside the app take effect without a restart.</summary>
+    public void StartWatching()
+    {
+        if (_watcher != null) return;
+
+        var dir = Path.GetDirectoryName(FilePath);
+        if (dir == null) return;
+
+        _watcher = new FileSystemWatcher(dir, Path.GetFileName(FilePath))
+        {
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
+        };
+        _watcher.Changed += (_, _) => DebounceReload();
+        _watcher.Created += (_, _) => DebounceReload();
+        _watcher.Renamed += (_, _) => DebounceReload();
+        _watcher.EnableRaisingEvents = true;
+        Log.Write("配置文件监听已启动");
+    }
+
+    private void DebounceReload()
+    {
+        try { _reloadTimer.Change(500, Timeout.Infinite); } catch (ObjectDisposedException) { }
+    }
+
+    private void Reload()
+    {
+        try
+        {
+            if (!File.Exists(FilePath)) return;
+
+            var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath));
+            if (loaded == null) return;
+
+            loaded.Normalize();
+            _settings = loaded;
+            Log.Write("配置已重新加载");
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"重新加载配置失败，保留当前设置: {ex.Message}");
+        }
     }
 
     public void SaveSoon()
@@ -268,8 +318,8 @@ public sealed class SettingsStore : IDisposable
         {
             if (!_pending) return;
             _pending = false;
-            Settings.Normalize();
-            json = JsonSerializer.Serialize(Settings, JsonOptions);
+            _settings.Normalize();
+            json = JsonSerializer.Serialize(_settings, JsonOptions);
         }
 
         try
@@ -319,6 +369,8 @@ public sealed class SettingsStore : IDisposable
 
     public void Dispose()
     {
+        _watcher?.Dispose();
+        _reloadTimer.Dispose();
         _timer.Dispose();
         lock (_lock) _pending = true;
         Flush();

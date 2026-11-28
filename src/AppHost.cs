@@ -10,6 +10,7 @@ internal sealed class AppHost
     private readonly Application _app;
     private readonly SettingsStore _store;
     private readonly AudioEngine _engine;
+    private readonly bool _headless;
     private readonly WinForms.NotifyIcon _tray;
     private readonly WinForms.ToolStripMenuItem _enabledItem;
     private readonly EventWaitHandle _showEvent;
@@ -19,13 +20,15 @@ internal sealed class AppHost
     {
         _app = app;
         _store = new SettingsStore();
+        _headless = _store.Settings.HeadlessMode;
+        if (_headless) _store.StartWatching();
         _engine = new AudioEngine(_store);
         _engine.Start();
 
         _enabledItem = new WinForms.ToolStripMenuItem("启用闪避", null, (_, _) => ToggleEnabled());
 
         var menu = new WinForms.ContextMenuStrip();
-        menu.Items.Add("打开设置", null, (_, _) => ShowWindow());
+        menu.Items.Add(_headless ? "编辑配置文件" : "打开设置", null, (_, _) => ShowWindow());
         menu.Items.Add(_enabledItem);
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add("重置目标音量为 100%", null, (_, _) => _engine.TestCommand = 3);
@@ -68,6 +71,12 @@ internal sealed class AppHost
 
     private void ShowWindow()
     {
+        if (_headless)
+        {
+            OpenConfig();
+            return;
+        }
+
         if (_window == null)
         {
             _window = new MainWindow(_store, _engine);
@@ -81,6 +90,22 @@ internal sealed class AppHost
         _window.Activate();
         _window.Topmost = true;
         _window.Topmost = false;
+    }
+
+    /// <summary>Headless mode: hand settings.json to the default editor instead of building a window.</summary>
+    private void OpenConfig()
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(_store.FilePath)
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"打开配置文件失败: {ex.Message}");
+        }
     }
 
     private void ToggleEnabled()
