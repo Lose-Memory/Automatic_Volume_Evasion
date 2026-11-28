@@ -77,11 +77,7 @@ public partial class MainWindow : Window
         Icon = AppIcon.CreateImageSource(64);
         ApplyTheme();
         RestorePlacement();
-        SourceInitialized += (_, _) =>
-        {
-            ApplyTitleBarTheme();
-            ApplyBackdrop();
-        };
+        SourceInitialized += (_, _) => ApplyTitleBarTheme();
 
         PathText.Text = $"配置：{store.FilePath}";
 
@@ -874,43 +870,6 @@ public partial class MainWindow : Window
 
         ThemeButton.Content = _store.Settings.Theme == "Dark" ? "浅色模式" : "深色模式";
         ApplyTitleBarTheme();
-        ApplyBackdrop();
-    }
-
-    /// <summary>
-    /// Windows 11 22H2+ can paint Mica (wallpaper tint) or Acrylic (frosted blur) behind the window.
-    /// The WPF surface has to be transparent for the backdrop to show; panels stay semi-opaque so
-    /// text never sits directly on the material.
-    /// </summary>
-    private void ApplyBackdrop()
-    {
-        var material = _store.Settings.WindowMaterial;
-        var supported = Environment.OSVersion.Version.Build >= 22621;
-        var glass = supported && material != "None";
-
-        // A fully transparent surface would put text on whatever is behind the window, so the
-// material shows through a high-opacity scrim instead.
-        Background = glass ? (Brush)FindResource("WindowGlassBrush") : (Brush)FindResource("WindowBrush");
-
-        if (glass && PresentationSource.FromVisual(this) is HwndSource source)
-            source.CompositionTarget.BackgroundColor = Colors.Transparent;
-
-        var handle = new WindowInteropHelper(this).Handle;
-        if (handle == IntPtr.Zero) return;
-
-        // DWMWA_SYSTEMBACKDROP_TYPE: 1 = none, 2 = Mica, 3 = Acrylic
-        var value = !glass ? 1 : material == "Acrylic" ? 3 : 2;
-        var hr = DwmSetWindowAttribute(handle, 38, ref value, sizeof(int));
-
-        // If the backdrop is rejected the transparent surface would show straight through the
-        // window, so fall back to the solid background instead.
-        if (glass && hr != 0)
-        {
-            Background = (Brush)FindResource("WindowBrush");
-            glass = false;
-        }
-
-        Log.Write($"窗口材质: {material}, DWM=0x{hr:X8}, glass={glass}");
     }
 
     /// <summary>Windows draws the caption itself; DWM's immersive-dark-mode flag is the only way to darken it.</summary>

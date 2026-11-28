@@ -1,0 +1,35 @@
+AutoVolume 配置说明
+
+本文件说明如何手动编辑 settings.json。settings.json 与 AutoVolume.exe 位于同一目录。
+
+一、怎么改
+1. 右键托盘图标，选择「编辑配置文件」；或直接双击 settings.json。
+2. 改完保存，程序会自动重新加载（约 0.5 秒），不需要重启。
+3. 如果保存的内容格式有误，程序会保留上一次的设置，并把原因写入 log.txt。
+
+二、常用设置
+HeadlessMode   仅后台模式。true：不创建设置窗口，内存约 20 MB，点托盘只打开本配置文件；
+               false：可以打开设置界面。
+Enabled        闪避总开关。false 时所有触发都不生效。
+ScanMsCapture  麦克风占用检测间隔（毫秒）。越小反应越快，CPU 占用越高。
+Theme          界面配色："Dark" 或 "Light"。
+Mic / Video    触发参数：Enabled 开关、ThresholdDb 阈值、SustainMs 持续时间、
+               HoldMs 释放延迟（毫秒）。
+Targets        目标程序列表，每项包含：
+                 Id            唯一标识，不要重复
+                 Name          显示名称
+                 Processes     进程名数组，不含 .exe
+                 Category      0 = 音乐，1 = 视频
+                 Enabled       是否启用
+                 OnMic         麦克风触发动作：0 忽略，1 压低，2 暂停
+                 OnMicDuckTo   压低到多少（0 ~ 1）
+                 OnVideo       视频触发动作：0 忽略，1 压低
+                 OnVideoDuckTo 视频触发时压低到多少（0 ~ 1）
+                 PauseHotkey   暂停快捷键（仅音乐），格式 { Ctrl, Shift, Alt, Key }
+                 AttackMs      音量下降速度（毫秒）
+                 ReleaseMs     音量恢复速度（毫秒）
+
+三、注意
+- 把 HeadlessMode 从 true 改回 false 后，需要重启程序才会出现设置界面。
+- Version、Window、AppVolumes 由程序自动维护，一般不需要修改。
+- 修改前建议复制一份 settings.json 作为备份。
