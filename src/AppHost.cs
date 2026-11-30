@@ -32,6 +32,8 @@ internal sealed class AppHost
         menu.Items.Add(_enabledItem);
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add("重置目标音量为 100%", null, (_, _) => _engine.TestCommand = 3);
+        menu.Items.Add(_headless ? "以有头模式重新启动" : "以无头模式重新启动", null,
+            (_, _) => RestartInOtherMode());
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) => Exit());
         menu.Opening += (_, _) => _enabledItem.Checked = _store.Settings.Enabled;
@@ -106,6 +108,40 @@ internal sealed class AppHost
         {
             Log.Write($"打开配置文件失败: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Re-launch in the opposite mode. The new instance waits for this one to exit
+    /// before taking the single-instance mutex; this one flushes the flipped
+    /// HeadlessMode to settings.json on exit.
+    /// </summary>
+    private void RestartInOtherMode()
+    {
+        var exe = Environment.ProcessPath;
+        if (exe == null)
+        {
+            Log.Write("重新启动失败: 无法定位程序路径");
+            return;
+        }
+
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = AppContext.BaseDirectory,
+                Arguments = $"--relaunch-wait {Environment.ProcessId}",
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"重新启动失败: {ex.Message}");
+            return;
+        }
+
+        _store.Settings.HeadlessMode = !_headless;
+        Log.Write(_headless ? "以有头模式重新启动" : "以无头模式重新启动");
+        Exit();
     }
 
     private void ToggleEnabled()

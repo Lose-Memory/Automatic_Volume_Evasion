@@ -30,6 +30,7 @@ Targets        目标程序列表，每项包含：
                  ReleaseMs     音量恢复速度（毫秒）
 
 三、注意
-- 把 HeadlessMode 从 true 改回 false 后，需要重启程序才会出现设置界面。
+- 把 HeadlessMode 从 true 改回 false 后，需要重启程序才会出现设置界面；也可以右键托盘图标，
+  选「以有头模式重新启动」，不必改本文件。
 - Version、Window、AppVolumes 由程序自动维护，一般不需要修改。
 - 修改前建议复制一份 settings.json 作为备份。

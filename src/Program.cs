@@ -33,6 +33,9 @@ internal static class Program
             return;
         }
 
+        // 托盘菜单切换运行模式重启时，新实例先等旧实例完全退出，再抢占单实例互斥体。
+        WaitForPreviousInstance(args);
+
         _mutex = new Mutex(true, @"Local\AutoVolume.SingleInstance", out var created);
         if (!created)
         {
@@ -43,6 +46,22 @@ internal static class Program
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         _ = new AppHost(app);
         app.Run();
+    }
+
+    private static void WaitForPreviousInstance(string[] args)
+    {
+        var index = Array.IndexOf(args, "--relaunch-wait");
+        if (index < 0 || index + 1 >= args.Length || !int.TryParse(args[index + 1], out var pid)) return;
+
+        try
+        {
+            using var previous = System.Diagnostics.Process.GetProcessById(pid);
+            previous.WaitForExit(10000);
+        }
+        catch (ArgumentException)
+        {
+            // 旧实例已经退出。
+        }
     }
 
     /// <summary>Headless check: pause every target, hold 6 s, resume, then exit.</summary>
