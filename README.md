@@ -195,6 +195,10 @@ dotnet publish src/AutoVolume.csproj -c Release -r win-x64 `
 
 ## 更新日志
 
+### v1.6.1
+
+- 有头模式启动时自动弹出设置窗口，不再静默缩到托盘
+
 ### v1.6.0
 
 - 新增「仅后台模式」：只运行托盘和音频引擎，不创建界面窗口，内存占用约 20 MB

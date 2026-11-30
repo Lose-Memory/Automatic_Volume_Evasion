@@ -68,6 +68,9 @@ internal sealed class AppHost
             e.Handled = true;
         };
 
+        // Headed mode launches with the settings window open instead of starting silently in the tray.
+        if (!_headless) _app.Startup += (_, _) => ShowWindow();
+
         Log.Write("AutoVolume 启动");
     }
 
