@@ -732,9 +732,22 @@ public sealed class AudioEngine : IDisposable
         runtime.Gain += (goal - runtime.Gain) * coefficient;
         if (MathF.Abs(runtime.Gain - goal) < 0.002f) runtime.Gain = goal;
 
-        runtime.State = runtime.Gain < 0.999f
-            ? $"压低到 {runtime.Gain * 100:0}%"
-            : (ducking ? "压低中" : "正常");
+        if (target.Category == TargetCategory.Music)
+        {
+            // 音乐目标：实际播放状态优先于压低显示——手动暂停也显示「已暂停」。
+            var running = IsRunning(target);
+            var playing = running && IsPlaying(target);
+            runtime.State = !running ? "未启动"
+                : !playing ? "已暂停"
+                : runtime.Gain < 0.999f ? $"压低到 {runtime.Gain * 100:0}%"
+                : (ducking ? "压低中" : "正常");
+        }
+        else
+        {
+            runtime.State = runtime.Gain < 0.999f
+                ? $"压低到 {runtime.Gain * 100:0}%"
+                : (ducking ? "压低中" : "正常");
+        }
 
         ApplyVolume(target, runtime.Gain);
 
