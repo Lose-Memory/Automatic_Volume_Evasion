@@ -47,6 +47,7 @@ public sealed class AudioEngine : IDisposable
     private readonly Dictionary<string, AppEntry> _apps = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, string> _processNames = new();
     private readonly Dictionary<string, TargetRuntime> _runtime = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (bool Running, DateTime At)> _runningCache = new(StringComparer.OrdinalIgnoreCase);
 
     // 会话按实例 ID 跟踪，不再每次扫描重新枚举（每次 GetSessionEnumerator 会泄漏原生内存）。
     private readonly List<SessionRef> _renderSessions = [];
@@ -696,13 +697,24 @@ public sealed class AudioEngine : IDisposable
         if (wantPause)
         {
             runtime.Gain = 1f;
-            var playing = IsPlaying(target);
-            if (!runtime.PausedByUs && playing)
+
+            // 状态按实际检测显示（进程是否运行 + 电平是否高于静音），而不是相信
+            // "我们发过暂停热键"这个标记——用户可能手动恢复播放，或热键没落到酷狗上。
+            var running = IsRunning(target);
+            var playing = running && IsPlaying(target);
+            if (!running)
+            {
+                runtime.PausedByUs = false; // 进程都不在了，这个标记不可能成立
+            }
+            else if (!runtime.PausedByUs && playing)
             {
                 if (Pause(target)) runtime.PausedByUs = true;
             }
-            runtime.State = runtime.PausedByUs ? "已暂停" : playing ? "暂停失败" : "等待播放";
-            var pauseCoarse = runtime.PausedByUs ? "已暂停" : playing ? "暂停失败" : "等待播放";
+
+            runtime.State = !running ? "未启动"
+                : playing ? (runtime.PausedByUs ? "播放中" : "暂停失败")
+                : "已暂停";
+            var pauseCoarse = runtime.State;
             if (pauseCoarse != runtime.Coarse)
             {
                 Log.Write($"{target.Name}: {pauseCoarse}");
@@ -921,6 +933,34 @@ public sealed class AudioEngine : IDisposable
 
     // ---- pause / resume ----
 
+    /// <summary>目标进程确实在运行（不带 .exe 的进程名）。带 500 ms 缓存，避免每个 tick 全量枚举进程。</summary>
+    private bool IsRunning(TargetSettings target)
+    {
+        var now = DateTime.UtcNow;
+        if (_runningCache.TryGetValue(target.Id, out var cached) && now - cached.At < TimeSpan.FromMilliseconds(500))
+            return cached.Running;
+
+        var running = false;
+        foreach (var process in target.Processes)
+        {
+            var procs = System.Diagnostics.Process.GetProcessesByName(Normalize(process));
+            try
+            {
+                if (procs.Length > 0)
+                {
+                    running = true;
+                    break;
+                }
+            }
+            finally
+            {
+                foreach (var p in procs) p.Dispose();
+            }
+        }
+        _runningCache[target.Id] = (running, now);
+        return running;
+    }
+
     /// <summary>A player keeps its session "active" for a while after pausing, so trust the meter.</summary>
     private bool IsPlaying(TargetSettings target)
     {
@@ -941,6 +981,13 @@ public sealed class AudioEngine : IDisposable
     private void Resume(TargetSettings target, TargetRuntime runtime)
     {
         runtime.PausedByUs = false;
+
+        // 进程不在就把热键射给焦点窗口了，直接跳过。
+        if (!IsRunning(target))
+        {
+            Log.Write($"{target.Name}: 进程不在运行，跳过恢复");
+            return;
+        }
 
         // The hotkey is a toggle: only send it while the app is actually paused.
         if (IsPlaying(target))
