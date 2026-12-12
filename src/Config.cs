@@ -80,8 +80,8 @@ public sealed class WindowPlacement
 
 public sealed class AppSettings
 {
-    /// <summary>Tray-only mode: never create the settings window; edit settings.json instead.</summary>
-    public bool HeadlessMode { get; set; }
+    /// <summary>Tray-only mode: never create the settings window; edit settings.json instead. Default on: the app starts silently in the tray.</summary>
+    public bool HeadlessMode { get; set; } = true;
 
     public int Version { get; set; } = 3;
 
