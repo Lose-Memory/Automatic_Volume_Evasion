@@ -8,8 +8,8 @@ AutoVolume 配置说明
 3. 如果保存的内容格式有误，程序会保留上一次的设置，并把原因写入 log.txt。
 
 二、常用设置
-HeadlessMode   仅后台模式。true：不创建设置窗口，内存约 20 MB，点托盘只打开本配置文件；
-               false：可以打开设置界面。
+HeadlessMode   仅后台模式。true：不创建设置窗口，内存约 20 MB，单击托盘图标会以
+               有头模式重启打开设置界面；false：启动时直接打开设置界面。
 Enabled        闪避总开关。false 时所有触发都不生效。
 ScanMsCapture  麦克风占用检测间隔（毫秒）。越小反应越快，CPU 占用越高。
 Theme          界面配色："Dark" 或 "Light"。
@@ -30,7 +30,6 @@ Targets        目标程序列表，每项包含：
                  ReleaseMs     音量恢复速度（毫秒）
 
 三、注意
-- 把 HeadlessMode 从 true 改回 false 后，需要重启程序才会出现设置界面；也可以右键托盘图标，
-  选「以有头模式重新启动」，不必改本文件。
+- 把 HeadlessMode 从 true 改回 false 后，单击托盘图标即可切换到有头模式，不必改本文件。
 - Version、Window、AppVolumes 由程序自动维护，一般不需要修改。
 - 修改前建议复制一份 settings.json 作为备份。

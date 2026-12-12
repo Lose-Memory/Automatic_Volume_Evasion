@@ -1015,6 +1015,9 @@ public partial class MainWindow : Window
         return Math.Clamp((db + 60f) / 60f, 0, 1);
     }
 
+    /// <summary>用户关闭窗口（不是托盘退出）时回调：宿主以此切换到无头模式重新启动。</summary>
+    public Action? ClosedToHeadless { get; set; }
+
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
         if (!_closing)
@@ -1022,6 +1025,7 @@ public partial class MainWindow : Window
             SavePlacement();
             e.Cancel = true;
             Hide();
+            ClosedToHeadless?.Invoke();
             return;
         }
 

@@ -28,12 +28,12 @@ internal sealed class AppHost
         _enabledItem = new WinForms.ToolStripMenuItem("启用闪避", null, (_, _) => ToggleEnabled());
 
         var menu = new WinForms.ContextMenuStrip();
-        menu.Items.Add(_headless ? "编辑配置文件" : "打开设置", null, (_, _) => ShowWindow());
+        // 无头模式下左键单击托盘图标用于切换到有头模式，编辑配置文件仍保留在菜单里。
+        menu.Items.Add(_headless ? "编辑配置文件" : "打开设置", null, (_, _) =>
+            { if (_headless) OpenConfig(); else ShowWindow(); });
         menu.Items.Add(_enabledItem);
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add("重置目标音量为 100%", null, (_, _) => _engine.TestCommand = 3);
-        menu.Items.Add(_headless ? "以有头模式重新启动" : "以无头模式重新启动", null,
-            (_, _) => RestartInOtherMode());
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) => Exit());
         menu.Opening += (_, _) => _enabledItem.Checked = _store.Settings.Enabled;
@@ -76,15 +76,20 @@ internal sealed class AppHost
 
     private void ShowWindow()
     {
+        // 无头模式不渲染界面：单击托盘图标直接以有头模式重启，由新进程弹出设置窗口。
         if (_headless)
         {
-            OpenConfig();
+            RestartInOtherMode();
             return;
         }
 
         if (_window == null)
         {
-            _window = new MainWindow(_store, _engine);
+            _window = new MainWindow(_store, _engine)
+            {
+                // 关闭设置窗口 = 退回无头模式：立即重启，释放界面渲染占用的内存。
+                ClosedToHeadless = RestartInOtherMode,
+            };
             _window.Closed += (_, _) => _window = null;
         }
 
@@ -114,9 +119,9 @@ internal sealed class AppHost
     }
 
     /// <summary>
-    /// Re-launch in the opposite mode. The new instance waits for this one to exit
-    /// before taking the single-instance mutex; this one flushes the flipped
-    /// HeadlessMode to settings.json on exit.
+    /// 以相反的模式重启：无头模式单击托盘图标 → 有头；关闭设置窗口 → 无头。
+    /// 新实例等本实例完全退出后才抢占单实例互斥体；本实例退出时把翻转后的
+    /// HeadlessMode 写入 settings.json。
     /// </summary>
     private void RestartInOtherMode()
     {
