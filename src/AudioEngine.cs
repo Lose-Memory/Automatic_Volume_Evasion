@@ -39,6 +39,10 @@ public sealed class AudioEngine : IDisposable
     private const int TickMs = 50;
     private const float SilenceDb = -100f;
 
+    /// <summary>暂停热键偶发没生效（日志里约 1%）：间隔 500 ms 重发，最多发送 PauseRetryMax 次（= 首次 + 重试 2 次）。</summary>
+    private const int PauseRetryIntervalMs = 500;
+    private const int PauseRetryMax = 3;
+
     /// <summary>兜底快照间隔：正常情况下新会话靠通知事件到达，这个只用来修复漏掉的事件。</summary>
     private static readonly TimeSpan SnapshotInterval = TimeSpan.FromMinutes(10);
 
@@ -255,7 +259,7 @@ public sealed class AudioEngine : IDisposable
         foreach (var target in settings.Targets)
         {
             var runtime = GetRuntime(target.Id);
-            ApplyTarget(target, runtime, settings, videoDb, elapsedMs);
+            ApplyTarget(target, runtime, settings, videoDb, elapsedMs, now);
         }
 
         Publish(settings, videoDb);
@@ -652,6 +656,8 @@ public sealed class AudioEngine : IDisposable
     {
         public float Gain = 1f;
         public bool PausedByUs;
+        public int PauseAttempts;
+        public DateTime LastPauseSentAt = DateTime.MinValue;
         public string State = "";
         public string Coarse = "";
     }
@@ -664,13 +670,14 @@ public sealed class AudioEngine : IDisposable
     }
 
     private void ApplyTarget(TargetSettings target, TargetRuntime runtime, AppSettings settings,
-        float videoDb, float elapsedMs)
+        float videoDb, float elapsedMs, DateTime now)
     {
         if (DryRun) return;
 
         if (!settings.Enabled || !target.Enabled)
         {
             if (runtime.PausedByUs) Resume(target, runtime);
+            runtime.PauseAttempts = 0;
             runtime.Gain = 1f;
             runtime.State = "已禁用";
             ApplyVolume(target, 1f);
@@ -705,10 +712,26 @@ public sealed class AudioEngine : IDisposable
             if (!running)
             {
                 runtime.PausedByUs = false; // 进程都不在了，这个标记不可能成立
+                runtime.PauseAttempts = 0;
             }
-            else if (!runtime.PausedByUs && playing)
+            else if (!playing)
             {
-                if (Pause(target)) runtime.PausedByUs = true;
+                // 已暂停（热键生效或用户自己暂停），本轮触发期间不再重发。
+                runtime.PauseAttempts = PauseRetryMax;
+            }
+            else if (!runtime.PausedByUs)
+            {
+                if (Pause(target))
+                {
+                    runtime.PausedByUs = true;
+                    runtime.LastPauseSentAt = now;
+                    runtime.PauseAttempts = 1;
+                }
+            }
+            else if (ShouldRetryPause(runtime, now) && Pause(target))
+            {
+                runtime.LastPauseSentAt = now;
+                runtime.PauseAttempts++;
             }
 
             runtime.State = !running ? "未启动"
@@ -725,6 +748,7 @@ public sealed class AudioEngine : IDisposable
         }
 
         if (runtime.PausedByUs) Resume(target, runtime);
+        runtime.PauseAttempts = 0;
 
         var goal = ducking ? Math.Clamp(duckTo, 0f, 1f) : 1f;
         var timeMs = goal < runtime.Gain ? target.AttackMs : target.ReleaseMs;
@@ -984,6 +1008,11 @@ public sealed class AudioEngine : IDisposable
         }
         return false;
     }
+
+    /// <summary>首次发送失败后，触发保持期间隔 PauseRetryIntervalMs 重发，最多 PauseRetryMax 次。</summary>
+    private static bool ShouldRetryPause(TargetRuntime runtime, DateTime now) =>
+        runtime.PauseAttempts < PauseRetryMax &&
+        (now - runtime.LastPauseSentAt).TotalMilliseconds >= PauseRetryIntervalMs;
 
     private bool Pause(TargetSettings target)
     {
