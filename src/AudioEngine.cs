@@ -43,6 +43,10 @@ public sealed class AudioEngine : IDisposable
     private const int PauseRetryIntervalMs = 500;
     private const int PauseRetryMax = 3;
 
+    /// <summary>恢复热键同样偶发没生效：按实际电平确认，未生效时间隔 500 ms 重发，最多发送 ResumeRetryMax 次。</summary>
+    private const int ResumeRetryIntervalMs = 500;
+    private const int ResumeRetryMax = 3;
+
     /// <summary>兜底快照间隔：正常情况下新会话靠通知事件到达，这个只用来修复漏掉的事件。</summary>
     private static readonly TimeSpan SnapshotInterval = TimeSpan.FromMinutes(10);
 
@@ -658,6 +662,8 @@ public sealed class AudioEngine : IDisposable
         public bool PausedByUs;
         public int PauseAttempts;
         public DateTime LastPauseSentAt = DateTime.MinValue;
+        public int ResumeAttempts;
+        public DateTime LastResumeSentAt = DateTime.MinValue;
         public string State = "";
         public string Coarse = "";
     }
@@ -676,7 +682,7 @@ public sealed class AudioEngine : IDisposable
 
         if (!settings.Enabled || !target.Enabled)
         {
-            if (runtime.PausedByUs) Resume(target, runtime);
+            if (runtime.PausedByUs) TryResume(target, runtime, now);
             runtime.PauseAttempts = 0;
             runtime.Gain = 1f;
             runtime.State = "已禁用";
@@ -704,6 +710,7 @@ public sealed class AudioEngine : IDisposable
         if (wantPause)
         {
             runtime.Gain = 1f;
+            runtime.ResumeAttempts = 0; // 新一轮暂停开始，恢复重试计数清零
 
             // 状态按实际检测显示（进程是否运行 + 电平是否高于静音），而不是相信
             // "我们发过暂停热键"这个标记——用户可能手动恢复播放，或热键没落到酷狗上。
@@ -747,7 +754,7 @@ public sealed class AudioEngine : IDisposable
             return;
         }
 
-        if (runtime.PausedByUs) Resume(target, runtime);
+        if (runtime.PausedByUs) TryResume(target, runtime, now);
         runtime.PauseAttempts = 0;
 
         var goal = ducking ? Math.Clamp(duckTo, 0f, 1f) : 1f;
@@ -1020,13 +1027,17 @@ public sealed class AudioEngine : IDisposable
         return MediaControl.SendHotkey(target.PauseHotkey);
     }
 
-    private void Resume(TargetSettings target, TargetRuntime runtime)
+    /// <summary>
+    /// 触发结束后恢复播放。热键是切换键，发出不代表生效：按实际电平确认已恢复前一直保留 PausedByUs，
+    /// 未生效时间隔 ResumeRetryIntervalMs 重发，最多 ResumeRetryMax 次。
+    /// </summary>
+    private void TryResume(TargetSettings target, TargetRuntime runtime, DateTime now)
     {
-        runtime.PausedByUs = false;
-
         // 进程不在就把热键射给焦点窗口了，直接跳过。
         if (!IsRunning(target))
         {
+            runtime.PausedByUs = false;
+            runtime.ResumeAttempts = 0;
             Log.Write($"{target.Name}: 进程不在运行，跳过恢复");
             return;
         }
@@ -1034,12 +1045,26 @@ public sealed class AudioEngine : IDisposable
         // The hotkey is a toggle: only send it while the app is actually paused.
         if (IsPlaying(target))
         {
-            Log.Write($"{target.Name}: 已在播放，跳过恢复");
+            Log.Write(runtime.ResumeAttempts > 0
+                ? $"{target.Name}: 已恢复播放"
+                : $"{target.Name}: 已在播放，跳过恢复");
+            runtime.PausedByUs = false;
+            runtime.ResumeAttempts = 0;
             return;
         }
 
-        Log.Write($"{target.Name}: 发送恢复热键");
-        MediaControl.SendHotkey(target.PauseHotkey);
+        if (runtime.ResumeAttempts >= ResumeRetryMax) return;
+        if (runtime.ResumeAttempts > 0 &&
+            (now - runtime.LastResumeSentAt).TotalMilliseconds < ResumeRetryIntervalMs) return;
+
+        Log.Write(runtime.ResumeAttempts == 0
+            ? $"{target.Name}: 发送恢复热键"
+            : $"{target.Name}: 恢复热键未生效，重发（第 {runtime.ResumeAttempts + 1} 次）");
+        if (MediaControl.SendHotkey(target.PauseHotkey))
+        {
+            runtime.ResumeAttempts++;
+            runtime.LastResumeSentAt = now;
+        }
     }
 
     // ---- snapshot ----
